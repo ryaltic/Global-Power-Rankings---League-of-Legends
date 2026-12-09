@@ -12,6 +12,14 @@ CREATE TABLE IF NOT EXISTS region_map (
     PRIMARY KEY (league, year)
 );
 
+-- Maps region_map.region onto the regions the model uses for region offsets.
+-- model_region NULL = not a home region (2025 LTA playoffs mixed North and South).
+-- Filled by Clean Layer.ipynb.
+CREATE TABLE IF NOT EXISTS region_group (
+    raw_region    VARCHAR PRIMARY KEY,
+    model_region  VARCHAR
+);
+
 CREATE TABLE IF NOT EXISTS teams (
     team_id         VARCHAR PRIMARY KEY,
     canonical_name  VARCHAR NOT NULL,
@@ -80,6 +88,23 @@ CREATE TABLE IF NOT EXISTS games (
     is_remake              BOOLEAN,
     length_s               INTEGER
 );
+
+-- A team's home region per year: the model region where it played most of its domestic games.
+-- Rebuilt from games by Clean Layer.ipynb.
+CREATE TABLE IF NOT EXISTS team_home_region (
+    team_id         VARCHAR,
+    year            INTEGER,
+    home_region     VARCHAR,
+    domestic_games  BIGINT,
+    n_regions       BIGINT,   -- > 1 means the team played domestic games in more than one region that year
+    PRIMARY KEY (team_id, year)
+);
+
+-- Latest known home region per team, for years where a team has no domestic games.
+CREATE VIEW IF NOT EXISTS team_home_region_latest AS
+SELECT team_id, arg_max(home_region, year) AS home_region
+FROM team_home_region
+GROUP BY team_id;
 
 CREATE TABLE IF NOT EXISTS champions (
     champion    VARCHAR PRIMARY KEY,

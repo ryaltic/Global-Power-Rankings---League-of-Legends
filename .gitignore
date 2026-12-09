@@ -1,3 +1,7 @@
 .env
 *.duckdb
 *.duckdb.wal
+*.lock
+.DS_Store
+__pycache__/
+.ipynb_checkpoints/
