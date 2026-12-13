@@ -167,8 +167,7 @@ CREATE TABLE IF NOT EXISTS player_games (
     vision_score      INTEGER,
     gold_diff_15      INTEGER,  -- nullable, same sources as game_team_stats
     cs_diff_15        INTEGER,  -- nullable
-    PRIMARY KEY (game_id, person_id),
-    FOREIGN KEY (game_id, team_id) REFERENCES game_team_stats (game_id, team_id)
+    PRIMARY KEY (game_id, person_id)
 );
 
 CREATE TABLE IF NOT EXISTS team_aliases (
