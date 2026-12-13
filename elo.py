@@ -155,13 +155,16 @@ class EloModel:
 
 
 def run_elo(games, k_factor=20, blue_bonus=0, intl_multi=1, region_k=0, regress_frac=0, blue_k=0, patch_k=0, fp_bonus=0, fp_k=0,
-            continuity=None, rf_full=None, rf_new=None):
+            continuity=None, rf_full=None, rf_new=None, inherit_min=None):
     """Run the model over `games` in order. Returns (games with predictions, fitted model).
 
     continuity: dict from load_continuity. If given, each team is regressed at its first game of the year
     instead of at the year boundary, by rf_new + (rf_full - rf_new) * continuity
     (rf_full: kept all five starters, rf_new: kept none). Teams without a continuity value use regress_frac.
     Without it, every team is regressed by regress_frac at the year boundary (old behaviour).
+    inherit_min (continuity mode only): a team with no rating yet whose opening lineup has at least this many
+    players from one team of the year before (rebrand / slot sale) starts from that team's rating, then is
+    regressed with continuity n_from_source / 5. None = off (starts at base_rating).
 
     Adds: blue_win_prob (before the game), blue_rating / red_rating (team ratings after the game),
     blue_offset / red_offset (region offsets after the game),
@@ -174,16 +177,25 @@ def run_elo(games, k_factor=20, blue_bonus=0, intl_multi=1, region_k=0, regress_
 
     probs, blue_ratings, red_ratings, blue_offsets, red_offsets, bonus_hist, fp_hist = [], [], [], [], [], [], []
     prev_year = None
-    last_year = {}   # team -> last year it played (continuity mode)
+    last_year = {}        # team -> last year it played (continuity mode)
+    before_regress = {}   # team -> rating just before its latest first-game regression
 
     def regress_at_first_game(team, year):
         """Continuity mode: regress a team once per year boundary it crossed since its last game."""
+        cont, source, n_source = continuity.get((team, year), (np.nan, None, 0))
+        if (inherit_min is not None and team not in model.ratings and pd.isna(cont)
+                and pd.notna(n_source) and n_source >= inherit_min and source in model.ratings):
+            # rebrand / slot sale: start from the source team's end-of-last-year rating
+            src = before_regress[source] if last_year.get(source) == year else model.ratings[source]
+            model.ratings[team] = src
+            model.regress_team(team, rf_new + (rf_full - rf_new) * n_source / 5)
+            return
         gap = year - last_year.get(team, year)
         if gap <= 0:
             return
         for _ in range(gap - 1):   # years the team didn't play at all
             model.regress_team(team, regress_frac)
-        cont = continuity.get((team, year), (np.nan,))[0]
+        before_regress[team] = model.get_ratings(team)
         frac = regress_frac if pd.isna(cont) else rf_new + (rf_full - rf_new) * cont
         model.regress_team(team, frac)
 
