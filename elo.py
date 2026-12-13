@@ -58,7 +58,7 @@ def intl_only(df):
 
 class EloModel:
     def __init__(self, k_factor=20, base_rating=1500, blue_bonus=0, intl_multi=1,
-                 region_k=0, regress_frac=0, blue_k=0):
+                 region_k=0, regress_frac=0, blue_k=0, patch_k=0):
         self.k_factor = k_factor
         self.base_rating = base_rating
         self.ratings = {}
@@ -68,6 +68,9 @@ class EloModel:
         self.region_k = region_k
         self.region_offset = {}
         self.regress_frac = regress_frac
+        self.patch_k = patch_k
+        self.patch_bonus = {}             # patch -> extra blue bonus on that patch (on top of blue_bonus)
+        self.last_patch = None
 
     def regress(self):
         """Pull every team rating part of the way back to the base (start of a new year)."""
@@ -80,22 +83,31 @@ class EloModel:
     def get_ratings(self, team):
         return self.ratings.get(team, self.base_rating)
 
-    def expected_score(self, rating_a, rating_b):
-        adj_a = rating_a + self.blue_bonus
+    def get_patch_bonus(self, patch):
+        """Extra blue bonus for this patch. A new patch starts from the most recently played patch's value."""
+        if patch is None or pd.isna(patch):
+            return self.patch_bonus.get(self.last_patch, 0)
+        if patch not in self.patch_bonus:
+            self.patch_bonus[patch] = self.patch_bonus.get(self.last_patch, 0)
+        self.last_patch = patch
+        return self.patch_bonus[patch]
+
+    def expected_score(self, rating_a, rating_b, bonus=0):
+        adj_a = rating_a + self.blue_bonus + bonus
         return 1 / (1 + 10 ** ((rating_b - adj_a) / 400))
 
-    def predict(self, blue_team_id, red_team_id, blue_home, red_home):
+    def predict(self, blue_team_id, red_team_id, blue_home, red_home, patch=None):
         r_blue = self.get_ratings(blue_team_id) + self.get_offset(blue_home)
         r_red = self.get_ratings(red_team_id) + self.get_offset(red_home)
-        return self.expected_score(r_blue, r_red)
+        return self.expected_score(r_blue, r_red, self.get_patch_bonus(patch))
 
-    def update(self, blue_team_id, red_team_id, blue_win, is_intl=False, blue_home=None, red_home=None):
+    def update(self, blue_team_id, red_team_id, blue_win, is_intl=False, blue_home=None, red_home=None, patch=None):
         k = self.k_factor * self.intl_multi if is_intl else self.k_factor
 
         r_blue = self.get_ratings(blue_team_id)
         r_red = self.get_ratings(red_team_id)
 
-        exp_blue = self.predict(blue_team_id, red_team_id, blue_home, red_home)
+        exp_blue = self.predict(blue_team_id, red_team_id, blue_home, red_home, patch)
         exp_red = 1 - exp_blue
 
         if blue_win == True:
@@ -113,19 +125,24 @@ class EloModel:
         # adaptive blue bonus: moves toward the observed blue result
         self.blue_bonus = self.blue_bonus + self.blue_k * (actual_blue - exp_blue)
 
+        # per-patch blue bonus: only this patch's value moves
+        if patch is not None and not pd.isna(patch):
+            self.patch_bonus[patch] += self.patch_k * (actual_blue - exp_blue)
+
         self.ratings[blue_team_id] = r_blue + k * (actual_blue - exp_blue)
         self.ratings[red_team_id] = r_red + k * (actual_red - exp_red)
 
 
-def run_elo(games, k_factor=20, blue_bonus=0, intl_multi=1, region_k=0, regress_frac=0, blue_k=0):
+def run_elo(games, k_factor=20, blue_bonus=0, intl_multi=1, region_k=0, regress_frac=0, blue_k=0, patch_k=0):
     """Run the model over `games` in order. Returns (games with predictions, fitted model).
 
     Adds: blue_win_prob (before the game), blue_rating / red_rating (team ratings after the game),
-    blue_offset / red_offset (region offsets after the game), blue_bonus_after.
+    blue_offset / red_offset (region offsets after the game),
+    blue_bonus_after (total blue bonus on that game's patch after the game: blue_bonus + patch bonus).
     """
     df = games.copy()
     model = EloModel(k_factor=k_factor, blue_bonus=blue_bonus, intl_multi=intl_multi,
-                     region_k=region_k, regress_frac=regress_frac, blue_k=blue_k)
+                     region_k=region_k, regress_frac=regress_frac, blue_k=blue_k, patch_k=patch_k)
     intl_flags = is_cross_region_event(df).to_numpy()
 
     probs, blue_ratings, red_ratings, blue_offsets, red_offsets, bonus_hist = [], [], [], [], [], []
@@ -136,16 +153,16 @@ def run_elo(games, k_factor=20, blue_bonus=0, intl_multi=1, region_k=0, regress_
             model.regress()
         prev_year = row.year
 
-        probs.append(model.predict(row.blue_team_id, row.red_team_id, row.blue_home, row.red_home))
+        probs.append(model.predict(row.blue_team_id, row.red_team_id, row.blue_home, row.red_home, row.patch))
 
         model.update(blue_team_id=row.blue_team_id, red_team_id=row.red_team_id, blue_win=row.blue_win,
-                     is_intl=bool(is_intl), blue_home=row.blue_home, red_home=row.red_home)
+                     is_intl=bool(is_intl), blue_home=row.blue_home, red_home=row.red_home, patch=row.patch)
 
         blue_ratings.append(model.get_ratings(row.blue_team_id))
         red_ratings.append(model.get_ratings(row.red_team_id))
         blue_offsets.append(model.get_offset(row.blue_home))
         red_offsets.append(model.get_offset(row.red_home))
-        bonus_hist.append(model.blue_bonus)
+        bonus_hist.append(model.blue_bonus + model.get_patch_bonus(row.patch))
 
     df['blue_win_prob'] = probs
     df['blue_rating'] = blue_ratings
