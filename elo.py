@@ -35,6 +35,10 @@ GAMES_SQL = """
     ORDER BY g.datetime_utc, g.match_id, g.game_num
 """
 
+CONTINUITY_SQL = """
+    SELECT team_id, year, continuity, source_team_id, n_from_source
+    FROM team_season_continuity
+"""
 
 def load_games(con):
     """One row per played game, in date order, with both teams' home regions."""
@@ -42,6 +46,12 @@ def load_games(con):
     assert games['blue_home'].notna().all() and games['red_home'].notna().all(), "team without a home region"
     return games
 
+def load_continuity(con):
+    """(team_id, year) -> (continuity, source_team_id, n_from_source). continuity is NaN if the team didn't play the year before."""
+    df = con.execute(CONTINUITY_SQL).df()
+    assert len(df) > 0, "team_season_continuity is empty: run the Clean Layer first"
+    return {(r.team_id, r.year): (r.continuity, r.source_team_id, r.n_from_source)
+            for r in df.itertuples(index=False)}
 
 def is_cross_region_event(df):
     """International events, minus regional finals (one region only, filed under Worlds)."""
@@ -78,6 +88,11 @@ class EloModel:
         """Pull every team rating part of the way back to the base (start of a new year)."""
         for team, rating in self.ratings.items():
             self.ratings[team] = self.base_rating + (1 - self.regress_frac) * (rating - self.base_rating)
+
+    def regress_team(self, team, frac):
+        """Pull one team's rating `frac` of the way back to the base."""
+        if team in self.ratings:
+            self.ratings[team] = self.base_rating + (1 - frac) * (self.ratings[team] - self.base_rating)
 
     def get_offset(self, region):
         return self.region_offset.get(region, 0)
@@ -139,8 +154,14 @@ class EloModel:
         self.ratings[red_team_id] = r_red + k * (actual_red - exp_red)
 
 
-def run_elo(games, k_factor=20, blue_bonus=0, intl_multi=1, region_k=0, regress_frac=0, blue_k=0, patch_k=0, fp_bonus=0, fp_k=0):
+def run_elo(games, k_factor=20, blue_bonus=0, intl_multi=1, region_k=0, regress_frac=0, blue_k=0, patch_k=0, fp_bonus=0, fp_k=0,
+            continuity=None, rf_full=None, rf_new=None):
     """Run the model over `games` in order. Returns (games with predictions, fitted model).
+
+    continuity: dict from load_continuity. If given, each team is regressed at its first game of the year
+    instead of at the year boundary, by rf_new + (rf_full - rf_new) * continuity
+    (rf_full: kept all five starters, rf_new: kept none). Teams without a continuity value use regress_frac.
+    Without it, every team is regressed by regress_frac at the year boundary (old behaviour).
 
     Adds: blue_win_prob (before the game), blue_rating / red_rating (team ratings after the game),
     blue_offset / red_offset (region offsets after the game),
@@ -153,10 +174,27 @@ def run_elo(games, k_factor=20, blue_bonus=0, intl_multi=1, region_k=0, regress_
 
     probs, blue_ratings, red_ratings, blue_offsets, red_offsets, bonus_hist, fp_hist = [], [], [], [], [], [], []
     prev_year = None
+    last_year = {}   # team -> last year it played (continuity mode)
+
+    def regress_at_first_game(team, year):
+        """Continuity mode: regress a team once per year boundary it crossed since its last game."""
+        gap = year - last_year.get(team, year)
+        if gap <= 0:
+            return
+        for _ in range(gap - 1):   # years the team didn't play at all
+            model.regress_team(team, regress_frac)
+        cont = continuity.get((team, year), (np.nan,))[0]
+        frac = regress_frac if pd.isna(cont) else rf_new + (rf_full - rf_new) * cont
+        model.regress_team(team, frac)
 
     for row, is_intl in zip(df.itertuples(), intl_flags):
-        if prev_year is not None and row.year != prev_year:
-            model.regress()
+        if continuity is None:
+            if prev_year is not None and row.year != prev_year:
+                model.regress()
+        else:
+            for team in (row.blue_team_id, row.red_team_id):
+                regress_at_first_game(team, row.year)
+                last_year[team] = row.year
         prev_year = row.year
 
         blue_fp = None if pd.isna(row.first_pick_team_id) else row.first_pick_team_id == row.blue_team_id
