@@ -170,6 +170,18 @@ CREATE TABLE IF NOT EXISTS player_games (
     PRIMARY KEY (game_id, person_id)
 );
 
+CREATE TABLE IF NOT EXISTS team_season_continuity (
+    team_id           VARCHAR,
+    year              INTEGER,
+    first_game_id     VARCHAR,   -- the team's first game of the year
+    n_players         INTEGER,   -- players in that game (5)
+    played_prev_year  BOOLEAN,   -- same team_id played the year before
+    continuity        DOUBLE,    -- share of the opening lineup that played for this team in its last 10 games of the year before; NULL if it didn't play
+    source_team_id    VARCHAR,   -- previous-year team that supplied most of the opening lineup (spots rebrands / slot sales)
+    n_from_source     INTEGER,
+    PRIMARY KEY (team_id, year)
+);
+
 CREATE TABLE IF NOT EXISTS team_aliases (
     alias           VARCHAR PRIMARY KEY,
     team_id         VARCHAR REFERENCES teams (team_id),
