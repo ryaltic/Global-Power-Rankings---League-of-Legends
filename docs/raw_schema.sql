@@ -323,6 +323,19 @@ CREATE TABLE IF NOT EXISTS raw.champions (
     ReleaseDate DATE
 );
 
+-- Riot's Global Power Rankings history (lolesports.com/gpr), not Leaguepedia: one row per team per snapshot (~every 10 days).
+CREATE TABLE IF NOT EXISTS raw.riot_gpr (
+    riot_team_id     VARCHAR,
+    name             VARCHAR,
+    code             VARCHAR,
+    home_league      VARCHAR,
+    date_calculated  TIMESTAMP,
+    gpr_score        INTEGER,   -- Riot's power score (team + league rating)
+    riot_elo         INTEGER,   -- Riot's team Elo
+    gpr_rank         INTEGER,
+    PRIMARY KEY (riot_team_id, date_calculated)
+);
+
 -- One row per table per pull, so refreshes know what was fetched and when.
 CREATE TABLE IF NOT EXISTS raw.pull_log (
     table_name  VARCHAR,

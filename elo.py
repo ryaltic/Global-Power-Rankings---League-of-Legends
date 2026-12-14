@@ -46,6 +46,18 @@ def load_games(con):
     assert games['blue_home'].notna().all() and games['red_home'].notna().all(), "team without a home region"
     return games
 
+RIOT_GPR_SQL = """
+    SELECT team_id, date_calculated AS date, gpr_score, riot_elo, gpr_rank
+    FROM riot_gpr
+    WHERE team_id IS NOT NULL
+"""
+
+
+def load_riot_gpr(con):
+    """Riot's GPR history: one row per team per snapshot (about every 10 days)."""
+    return con.execute(RIOT_GPR_SQL).df()
+
+
 def load_continuity(con):
     """(team_id, year) -> (continuity, source_team_id, n_from_source). continuity is NaN if the team didn't play the year before."""
     df = con.execute(CONTINUITY_SQL).df()
@@ -309,11 +321,43 @@ def _offsets_as_of(elo_df, cutoff):
     return both.groupby('region')['offset'].last()
 
 
-def ranking(elo_df, cutoff, active_days=None, team_names=None):
+def _pending_regression(top, cutoff, settings, base_rating=1500):
+    """Apply the start-of-year regression to teams that haven't played yet in the cutoff's year.
+
+    run_elo only regresses a team when it plays (continuity mode) or when the first game of a new year is
+    processed, so without this an early-season ranking would show last year's ratings.
+    Uses the continuity of the team's first game of that year when it's known (rosters are announced
+    before the season), else regress_frac.
+    """
+    regress_frac = settings.get('regress_frac', 0)
+    continuity = settings.get('continuity')
+    rf_full, rf_new = settings.get('rf_full'), settings.get('rf_new')
+    year = cutoff.year
+
+    def regressed(team, rating, last_game):
+        gap = year - last_game.year
+        if gap <= 0:
+            return rating
+        dev = (rating - base_rating) * (1 - regress_frac) ** (gap - 1)
+        frac = regress_frac
+        if continuity is not None:
+            cont = continuity.get((team, year), (np.nan,))[0]
+            if pd.notna(cont):
+                frac = rf_new + (rf_full - rf_new) * cont
+        return base_rating + (1 - frac) * dev
+
+    top = top.copy()
+    top['team_rating'] = [regressed(t, r, lg) for t, r, lg in zip(top.index, top['team_rating'], top['last_game'])]
+    return top
+
+
+def ranking(elo_df, cutoff, active_days=None, team_names=None, settings=None):
     """Global ranking as of `cutoff`: team rating + its region's offset, both as of that date.
 
     active_days: keep only teams that played in the `active_days` before the cutoff.
     team_names: optional Series team_id -> short name for display.
+    settings: the run_elo settings used for elo_df (e.g. STANDARD). If given, teams that haven't played
+              yet in the cutoff's year get their pending start-of-year regression.
     """
     cutoff = pd.Timestamp(cutoff)
     hist = _team_history(elo_df)
@@ -321,6 +365,8 @@ def ranking(elo_df, cutoff, active_days=None, team_names=None):
     last = hist.groupby('team_id').last()
 
     top = last[['team_rating', 'region', 'datetime_utc']].rename(columns={'datetime_utc': 'last_game'})
+    if settings is not None:
+        top = _pending_regression(top, cutoff, settings)
     top['offset'] = top['region'].map(_offsets_as_of(elo_df, cutoff)).fillna(0)
     top['effective'] = top['team_rating'] + top['offset']
 
@@ -333,3 +379,75 @@ def ranking(elo_df, cutoff, active_days=None, team_names=None):
     top = top.sort_values('effective', ascending=False).reset_index()
     top.index = top.index + 1
     return top
+
+
+def weekly_rankings(elo_df, start, end, settings=None, active_days=180, team_names=None, freq='W-MON'):
+    """One ranking per week (as of each Monday 00:00 UTC by default), stacked into one long table.
+
+    Adds rank / rank_change / effective_change vs the previous week (NaN when the team wasn't ranked then).
+    active_days defaults to 180 so the off-season (no games from Worlds to January) keeps its teams.
+    """
+    frames = []
+    for cutoff in pd.date_range(start, end, freq=freq):
+        r = ranking(elo_df, cutoff, active_days=active_days, team_names=team_names, settings=settings)
+        frames.append(r.rename_axis('rank').reset_index().assign(week=cutoff))
+    weekly = pd.concat(frames, ignore_index=True)
+
+    weekly = weekly.sort_values(['team_id', 'week'])
+    prev = weekly.groupby('team_id')[['rank', 'effective', 'week']].shift()
+    consecutive = (weekly['week'] - prev['week']) == pd.Timedelta(weeks=1)
+    weekly['rank_change'] = (prev['rank'] - weekly['rank']).where(consecutive)   # + = moved up
+    weekly['effective_change'] = (weekly['effective'] - prev['effective']).where(consecutive)
+    cols = ['week', 'rank', 'team_id'] + (['name'] if 'name' in weekly else []) + \
+           ['region', 'effective', 'team_rating', 'offset', 'last_game', 'rank_change', 'effective_change']
+    return weekly.sort_values(['week', 'rank'])[cols].reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Benchmarks
+# ---------------------------------------------------------------------------
+
+def _ratings_asof(df, ratings, col):
+    """Add blue_<col> / red_<col>: each team's value from the latest snapshot strictly before the game."""
+    ratings = ratings.sort_values('date')
+    out = df.sort_values('datetime_utc')
+    for side in ['blue', 'red']:
+        r = ratings[['date', 'team_id', col]].rename(columns={'team_id': f'{side}_team_id', col: f'{side}_{col}'})
+        out = pd.merge_asof(out, r, left_on='datetime_utc', right_on='date', by=f'{side}_team_id',
+                            direction='backward', allow_exact_matches=False).drop(columns='date')
+    return out
+
+
+def gpr_benchmark(elo_df, gpr, settings=None):
+    """Compare our model with Riot's Global Power Rankings, game by game.
+
+    Riot only publishes a snapshot about every 10 days, so besides our live predictions (blue_win_prob)
+    this adds `ours_frozen`: our effective ratings frozen at the same snapshot dates, the fair comparison.
+    Each frozen rating (ours_frozen, riot_elo, riot_gpr) becomes a win probability through a logistic fit
+    on the train period only: P(blue) = 1 / (1 + exp(-(a + b * (blue - red) / 400))).
+    Keeps only games where both teams have all three ratings. Returns (games, fits).
+    """
+    from sklearn.linear_model import LogisticRegression
+
+    snaps = sorted(gpr['date'].unique())
+    frozen = pd.concat([ranking(elo_df, d, settings=settings)[['team_id', 'effective']].assign(date=d)
+                        for d in snaps], ignore_index=True)
+
+    cols = ['game_id', 'datetime_utc', 'tournament_id', 'event_region', 'blue_team_id', 'red_team_id',
+            'blue_win', 'blue_win_prob']
+    df = elo_df[cols].copy()
+    df = _ratings_asof(df, gpr, 'gpr_score')
+    df = _ratings_asof(df, gpr, 'riot_elo')
+    df = _ratings_asof(df, frozen, 'effective')
+    sides = ['blue_gpr_score', 'red_gpr_score', 'blue_riot_elo', 'red_riot_elo', 'blue_effective', 'red_effective']
+    df = add_period(df.dropna(subset=sides)).sort_values('datetime_utc')
+
+    fits = {}
+    for name, col in [('ours_frozen', 'effective'), ('riot_elo', 'riot_elo'), ('riot_gpr', 'gpr_score')]:
+        x = ((df[f'blue_{col}'] - df[f'red_{col}']) / 400).to_frame('diff')
+        train = df['period'] == 'train'
+        lr = LogisticRegression(C=1e6).fit(x[train], df.loc[train, 'blue_win'])
+        df[name] = lr.predict_proba(x)[:, 1]
+        fits[name] = {'intercept': lr.intercept_[0], 'slope': lr.coef_[0][0]}
+    return df, pd.DataFrame(fits).T
+

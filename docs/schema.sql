@@ -182,6 +182,16 @@ CREATE TABLE IF NOT EXISTS team_season_continuity (
     PRIMARY KEY (team_id, year)
 );
 
+CREATE TABLE IF NOT EXISTS riot_gpr (
+    team_id          VARCHAR REFERENCES teams (team_id),
+    riot_team_id     VARCHAR,
+    date_calculated  TIMESTAMP,
+    gpr_score        INTEGER,
+    riot_elo         INTEGER,
+    gpr_rank         INTEGER,
+    PRIMARY KEY (riot_team_id, date_calculated)
+);
+
 CREATE TABLE IF NOT EXISTS team_aliases (
     alias           VARCHAR PRIMARY KEY,
     team_id         VARCHAR REFERENCES teams (team_id),
