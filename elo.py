@@ -286,6 +286,32 @@ def score_periods(df, model_name, settings="", y_prob='blue_win_prob', periods=(
     return pd.DataFrame(rows)
 
 
+def paired_bootstrap(df, prob_a, prob_b, n_boot=2000, periods=('test_A', 'test_B'), seed=0):
+    """Is model B's log loss really lower than model A's on the same games?
+
+    df: one row per game with blue_win, match_id, datetime_utc and the two probability columns.
+    Resamples whole matches (games in a series aren't independent) n_boot times.
+    Returns: diff = mean log loss B - A (negative = B better), its 95% interval, and p_b_better = share of
+    resamples where B wins. Call a gain real when the interval stays below 0 (p_b_better >= 0.975).
+    """
+    d = add_period(df)
+    d = d[d['period'].isin(periods)]
+    y = d['blue_win'].to_numpy().astype(bool)
+
+    def game_ll(p):
+        p = np.clip(p.to_numpy(), 1e-15, 1 - 1e-15)
+        return -np.where(y, np.log(p), np.log(1 - p))
+
+    per_game = pd.DataFrame({'match_id': d['match_id'].to_numpy(), 'diff': game_ll(d[prob_b]) - game_ll(d[prob_a])})
+    per_match = per_game.groupby('match_id')['diff'].agg(['sum', 'size'])
+    sums, sizes = per_match['sum'].to_numpy(), per_match['size'].to_numpy()
+    idx = np.random.default_rng(seed).integers(0, len(per_match), size=(n_boot, len(per_match)))
+    boot = sums[idx].sum(axis=1) / sizes[idx].sum(axis=1)
+    return {'A': prob_a, 'B': prob_b, 'diff': per_game['diff'].mean(),
+            'ci_low': np.percentile(boot, 2.5), 'ci_high': np.percentile(boot, 97.5),
+            'p_b_better': (boot < 0).mean(), 'n_games': len(per_game), 'n_matches': len(per_match)}
+
+
 def pivot_scores(results, value='log_loss_score'):
     return results.pivot_table(index='model', columns=['period', 'subset'], values=value).round(4)
 
@@ -433,7 +459,7 @@ def gpr_benchmark(elo_df, gpr, settings=None):
     frozen = pd.concat([ranking(elo_df, d, settings=settings)[['team_id', 'effective']].assign(date=d)
                         for d in snaps], ignore_index=True)
 
-    cols = ['game_id', 'datetime_utc', 'tournament_id', 'event_region', 'blue_team_id', 'red_team_id',
+    cols = ['game_id', 'match_id', 'datetime_utc', 'tournament_id', 'event_region', 'blue_team_id', 'red_team_id',
             'blue_win', 'blue_win_prob']
     df = elo_df[cols].copy()
     df = _ratings_asof(df, gpr, 'gpr_score')
